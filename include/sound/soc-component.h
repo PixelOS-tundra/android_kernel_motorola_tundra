@@ -449,7 +449,7 @@ int snd_soc_component_compr_set_next_track_param(struct snd_compr_stream *cstrea
 						union snd_codec_options *codec_options);
 #endif
 
-int snd_soc_pcm_component_pointer(struct snd_pcm_substream *substream);
+snd_pcm_uframes_t snd_soc_pcm_component_pointer(struct snd_pcm_substream *substream);
 int snd_soc_pcm_component_ioctl(struct snd_pcm_substream *substream,
 				unsigned int cmd, void *arg);
 #ifdef CONFIG_AUDIO_QGKI
