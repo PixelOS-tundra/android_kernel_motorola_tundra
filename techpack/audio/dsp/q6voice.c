@@ -1256,13 +1256,77 @@ fail:
 	return ret;
 }
 
+/*
+ * The CMA calibration block (CVP_VOCPROC_CAL) is shared between HLOS and the
+ * ADSP once, the first time it is sent, and stays shared until the voice
+ * session is torn down or the block is freed. Moving it back to HLOS on every
+ * device switch (deregister) and to the ADSP again on register left the ADSP
+ * parsing calibration it could no longer read, which crashed audio_process
+ * on in-call device switches.
+ */
+static phys_addr_t hyp_assigned_paddr;
+
+static int voice_cal_share(struct cal_block_data *cal_block)
+{
+	u64 src_vmid_list = BIT_ULL(VMID_HLOS);
+	struct qcom_scm_vmperm dst_vmids[] = {
+		{QCOM_SCM_VMID_HLOS, PERM_READ | PERM_WRITE | PERM_EXEC},
+		{VMID_LPASS, PERM_READ | PERM_WRITE},
+		{VMID_ADSP_HEAP, PERM_READ | PERM_WRITE},
+	};
+	int ret;
+
+	if (hyp_assigned) {
+		if (hyp_assigned_paddr == cal_block->cal_data.paddr)
+			return 0;
+		pr_err("%s: another cal block is still shared\n", __func__);
+		return -EBUSY;
+	}
+	ret = qcom_scm_assign_mem(cal_block->cal_data.paddr,
+				  cal_block->map_data.map_size,
+				  &src_vmid_list, dst_vmids,
+				  ARRAY_SIZE(dst_vmids));
+	if (ret < 0) {
+		pr_err("%s: qcom_scm_assign_mem failed ret = %d size = %d\n",
+		       __func__, ret, cal_block->map_data.map_size);
+		return ret;
+	}
+	hyp_assigned = true;
+	hyp_assigned_paddr = cal_block->cal_data.paddr;
+	pr_debug("%s: cal block shared with the ADSP\n", __func__);
+	return 0;
+}
+
+static int voice_cal_unshare(struct cal_block_data *cal_block)
+{
+	u64 src_vmid_list = BIT_ULL(VMID_HLOS) | BIT_ULL(VMID_LPASS) |
+			    BIT_ULL(VMID_ADSP_HEAP);
+	struct qcom_scm_vmperm dst_vmids[] = {
+		{QCOM_SCM_VMID_HLOS, PERM_READ | PERM_WRITE | PERM_EXEC},
+	};
+	int ret;
+
+	if (!hyp_assigned || hyp_assigned_paddr != cal_block->cal_data.paddr)
+		return 0;
+	ret = qcom_scm_assign_mem(cal_block->cal_data.paddr,
+				  cal_block->map_data.map_size,
+				  &src_vmid_list, dst_vmids,
+				  ARRAY_SIZE(dst_vmids));
+	if (ret < 0) {
+		pr_err("%s: qcom_scm_assign_mem failed ret = %d size = %d\n",
+		       __func__, ret, cal_block->map_data.map_size);
+		return ret;
+	}
+	hyp_assigned = false;
+	hyp_assigned_paddr = 0;
+	pr_debug("%s: cal block returned to HLOS\n", __func__);
+	return 0;
+}
+
 static int voice_unmap_cal_block(struct voice_data *v, int cal_index)
 {
 	int result = 0;
 	struct cal_block_data *cal_block;
-	u64 src_vmid_list = BIT(VMID_LPASS) | BIT_ULL(VMID_ADSP_HEAP);
-        struct qcom_scm_vmperm dst_vmids[] = {{QCOM_SCM_VMID_HLOS,
-                PERM_READ | PERM_WRITE | PERM_EXEC}};
 
 	if (common.cal_data[cal_index] == NULL) {
 		pr_err("%s: Cal type is NULL, index %d!\n",
@@ -1304,9 +1368,7 @@ static int voice_unmap_cal_block(struct voice_data *v, int cal_index)
 			result = -EINVAL;
 			goto unlock;
 		}
-		result = qcom_scm_assign_mem(cal_block->cal_data.paddr,
-                                         cal_block->map_data.map_size,
-                                         &src_vmid_list, dst_vmids, ARRAY_SIZE(dst_vmids));
+		result = voice_cal_unshare(cal_block);
 		if (result < 0) {
 			pr_err("%s: qcom_scm_assign_mem failed result = %d addr = 0x%pK size = %d\n",
 				__func__, result, cal_block->cal_data.paddr,
@@ -1315,8 +1377,6 @@ static int voice_unmap_cal_block(struct voice_data *v, int cal_index)
 			result = -EINVAL;
 			goto unlock;
 		}
-		hyp_assigned = false;
-		pr_debug("%s: qcom_scm_assign_mem success\n", __func__);
 	}
 	cal_block->map_data.q6map_handle = 0;
 unlock:
@@ -1334,9 +1394,6 @@ static int voice_destroy_mvm_cvs_session(struct voice_data *v)
 	void *apr_mvm, *apr_cvs;
 	u16 mvm_handle, cvs_handle;
 	struct cal_block_data *cal_block;
-	u64 src_vmid_list = BIT(VMID_LPASS) | BIT_ULL(VMID_ADSP_HEAP);
-        struct qcom_scm_vmperm dst_vmids[] = {{QCOM_SCM_VMID_HLOS,
-                PERM_READ | PERM_WRITE | PERM_EXEC}};
 
 	if (v == NULL) {
 		pr_err("%s: v is NULL\n", __func__);
@@ -1540,9 +1597,7 @@ fail:
 				mutex_unlock(&common.cal_data[CVP_VOCPROC_CAL]->lock);
 				return -EINVAL;
 			}
-			result = qcom_scm_assign_mem(cal_block->cal_data.paddr,
-                                         cal_block->map_data.map_size,
-                                         &src_vmid_list, dst_vmids, ARRAY_SIZE(dst_vmids));
+			result = voice_cal_unshare(cal_block);
 			if (result < 0) {
 				pr_err("%s: qcom_scm_assign_mem failed result = %d addr = 0x%pK size = %d\n",
 					__func__, result,
@@ -1551,7 +1606,6 @@ fail:
 				mutex_unlock(&common.cal_data[CVP_VOCPROC_CAL]->lock);
 				return -EINVAL;
 			}
-			hyp_assigned = false;
 			pr_debug("%s: qcom_scm_assign_mem success\n", __func__);
 			mutex_unlock(&common.cal_data[CVP_VOCPROC_CAL]->lock);
 		}
@@ -2765,11 +2819,6 @@ static int voice_get_cal(struct cal_block_data **cal_block,
 			 int col_data_idx, int session_id)
 {
 	int ret = 0;
-	u64 src_vmid_list = BIT_ULL(VMID_HLOS);
-	struct qcom_scm_vmperm dst_vmids[] = {
-		{VMID_LPASS, PERM_READ | PERM_WRITE},
-		{VMID_ADSP_HEAP, PERM_READ | PERM_WRITE},
-	};
 	*cal_block = cal_utils_get_only_cal_block(
 		common.cal_data[cal_block_idx]);
 	if (*cal_block == NULL) {
@@ -2788,9 +2837,7 @@ static int voice_get_cal(struct cal_block_data **cal_block,
 			ret = -EINVAL;
 			goto done;
 		}
-		ret = qcom_scm_assign_mem((*cal_block)->cal_data.paddr,
-                                      (*cal_block)->map_data.map_size,
-                                      &src_vmid_list, dst_vmids, ARRAY_SIZE(dst_vmids));
+		ret = voice_cal_share(*cal_block);
 		if (ret < 0) {
 			pr_err("%s: qcom_scm_assign_mem failed ret = %d addr = 0x%pK size = %d\n",
 				__func__, ret, (*cal_block)->cal_data.paddr,
@@ -2798,8 +2845,6 @@ static int voice_get_cal(struct cal_block_data **cal_block,
 			ret = -EINVAL;
 			goto done;
 		}
-		hyp_assigned = true;
-		pr_debug("%s: qcom_scm_assign_mem  success\n", __func__);
 	}
 	ret = remap_cal_data(*cal_block, session_id);
 	if (ret < 0) {
@@ -3400,9 +3445,6 @@ static int voice_send_cvp_deregister_cal_cmd(struct voice_data *v)
 	int ret = 0;
 	int cal_index = CVP_VOCPROC_CAL;
 	struct cal_block_data *cal_block;
-	u64 src_vmid_list = BIT(VMID_LPASS) | BIT_ULL(VMID_ADSP_HEAP);
-        struct qcom_scm_vmperm dst_vmids[] = {{QCOM_SCM_VMID_HLOS,
-                PERM_READ | PERM_WRITE | PERM_EXEC}};
 
 	memset(&cvp_dereg_cal_cmd, 0, sizeof(cvp_dereg_cal_cmd));
 
@@ -3458,28 +3500,7 @@ static int voice_send_cvp_deregister_cal_cmd(struct voice_data *v)
 		ret = -EINVAL;
 		goto done;
 	}
-	pr_debug("%s: use hyp assigned %d\n",__func__, hyp_assigned);
-	if (cal_block->cma_mem && hyp_assigned) {
-		if (cal_block->cal_data.paddr == 0 ||
-		    cal_block->map_data.map_size <= 0) {
-			pr_err("%s: No address to map!\n", __func__);
-			ret = -EINVAL;
-			goto done;
-		}
-		ret = qcom_scm_assign_mem(cal_block->cal_data.paddr,
-                                      cal_block->map_data.map_size,
-                                      &src_vmid_list, dst_vmids, ARRAY_SIZE(dst_vmids));
-		if (ret < 0) {
-			pr_err("%s: qcom_scm_assign_mem failed result = %d addr = 0x%pK size = %d\n",
-				__func__, ret, cal_block->cal_data.paddr,
-				cal_block->map_data.map_size);
-			ret = -EINVAL;
-			goto done;
-		} else {
-			hyp_assigned = false;
-			pr_debug("%s: qcom_scm_assign_mem success\n", __func__);
-		}
-	}
+	/* The CMA block stays shared with the ADSP until the session ends */
 
 	if (v->async_err > 0) {
 		pr_err("%s: DSP returned error[%s]\n",
@@ -7240,11 +7261,7 @@ EXPORT_SYMBOL(voc_standby_voice_call);
 int voc_disable_device(uint32_t session_id)
 {
 	struct voice_data *v = voice_get_session(session_id);
-	int ret = 0, result = 0;
-	struct cal_block_data *cal_block;
-	u64 src_vmid_list = BIT(VMID_LPASS) | BIT_ULL(VMID_ADSP_HEAP);
-        struct qcom_scm_vmperm dst_vmids[] = {{QCOM_SCM_VMID_HLOS,
-                PERM_READ | PERM_WRITE | PERM_EXEC}};
+	int ret = 0;
 
 	if (v == NULL) {
 		pr_err("%s: v is NULL\n", __func__);
@@ -7278,43 +7295,6 @@ int voc_disable_device(uint32_t session_id)
 	}
 
 fail:
-	if (hyp_assigned) {
-		mutex_lock(&common.cal_data[CVP_VOCPROC_CAL]->lock);
-		cal_block = cal_utils_get_only_cal_block(
-				common.cal_data[CVP_VOCPROC_CAL]);
-		if (cal_block == NULL) {
-			pr_err("%s: Cal block NULL, CVP_VOCPROC_CAL!\n",
-				__func__);
-			ret = -EINVAL;
-			mutex_unlock(&common.cal_data[CVP_VOCPROC_CAL]->lock);
-			goto done;
-		}
-		if (cal_block->cma_mem) {
-			if (cal_block->cal_data.paddr == 0 ||
-			    cal_block->map_data.map_size <= 0) {
-				pr_err("%s: No address to map!\n", __func__);
-				ret = -EINVAL;
-				mutex_unlock(&common.cal_data[CVP_VOCPROC_CAL]->lock);
-				goto done;
-			}
-			ret = qcom_scm_assign_mem(cal_block->cal_data.paddr,
-					cal_block->map_data.map_size,
-					&src_vmid_list, dst_vmids, ARRAY_SIZE(dst_vmids));
-			if (result < 0) {
-				pr_err("%s: qcom_scm_assign_mem failed result = %d addr = 0x%pK size = %d\n",
-					__func__,
-					result,
-					cal_block->cal_data.paddr,
-					cal_block->map_data.map_size);
-				ret = -EINVAL;
-				mutex_unlock(&common.cal_data[CVP_VOCPROC_CAL]->lock);
-				goto done;
-			}
-			hyp_assigned = false;
-			pr_debug("%s: qcom_scm_assign_mem success\n", __func__);
-			mutex_unlock(&common.cal_data[CVP_VOCPROC_CAL]->lock);
-		}
-	}
 done:
 	mutex_unlock(&v->lock);
 
@@ -9350,6 +9330,16 @@ static int voice_dealloc_cal(int32_t cal_type,
 		goto done;
 	}
 
+	if (cal_index == CVP_VOCPROC_CAL && hyp_assigned) {
+		struct cal_block_data *cal_block;
+
+		mutex_lock(&common.cal_data[cal_index]->lock);
+		cal_block = cal_utils_get_only_cal_block(
+				common.cal_data[cal_index]);
+		if (cal_block && cal_block->cma_mem)
+			voice_cal_unshare(cal_block);
+		mutex_unlock(&common.cal_data[cal_index]->lock);
+	}
 	ret = cal_utils_dealloc_cal(data_size, data,
 		common.cal_data[cal_index]);
 	if (ret < 0) {
@@ -10559,6 +10549,7 @@ int __init voice_init(void)
 	if (rc == 0) {
 		module_initialized = true;
 		hyp_assigned = false;
+		hyp_assigned_paddr = 0;
 	}
 
 	voc_get_cvd_version(common.cvd_version);
