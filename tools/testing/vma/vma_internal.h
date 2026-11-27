@@ -802,6 +802,8 @@ static inline bool is_mergeable_vm_userfaultfd_ctx(struct vm_area_struct *vma,
 	return true;
 }
 
+#define vma_has_uffd_without_event_remap(vma) false
+
 static inline bool anon_vma_name_eq(struct anon_vma_name *anon_name1,
 				    struct anon_vma_name *anon_name2)
 {
@@ -1459,6 +1461,31 @@ static inline vm_flags_t ksm_vma_flags(const struct mm_struct *mm,
 		const struct file *file, vm_flags_t vm_flags)
 {
 	return vm_flags;
+}
+
+static inline void ptshare_vma_init_from(struct vm_area_struct *dest,
+					 const struct vm_area_struct *src)
+{
+}
+
+#define vmg_is_ptshare_client(vmg)	((void)(vmg), false)
+
+static inline bool vma_is_ptshare_shadow(const struct vm_area_struct *vma)
+{
+	return false;
+}
+
+static inline int ptshare_unshare_vma_locked(struct vm_area_struct *vma)
+{
+	return 0;
+}
+
+static inline void ptshare_put_vma(struct vm_area_struct *vma)
+{
+}
+
+static inline void ptshare_abort_new_vma(struct vm_area_struct *vma)
+{
 }
 
 #endif	/* __MM_VMA_INTERNAL_H */
